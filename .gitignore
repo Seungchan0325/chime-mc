@@ -1,0 +1,12 @@
+.gradle/
+build/
+out/
+*.jar
+.idea/
+*.iml
+.vscode/
+.DS_Store
+memos.json
+knowledge.json
+history.json
+detective.json

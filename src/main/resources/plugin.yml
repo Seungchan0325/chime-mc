@@ -1,0 +1,23 @@
+name: ChimeMC
+version: 2.0.0
+main: kr.pe.lsc.chimemc.ChimePlugin
+api-version: '26.1'
+description: Ambient, context-aware LLM AI companion for Paper 26.3 with gaze awareness, proactive Minecraft Wiki/web search, switchable persona presets, and detective logs.
+authors: [Seungchan0325]
+
+commands:
+  ai:
+    description: AI 친구와 대화하거나 말투·검색·메모·지식을 관리합니다.
+    usage: /ai <질문 | help | search | wiki | style | teach | forget | memo | log | info | quiet | status | clear | reload>
+    aliases: [bot, chime]
+  aip:
+    description: AI 친구에게 나만 보이게 질문합니다.
+    usage: /aip <질문>
+
+permissions:
+  chimemc.use:
+    description: AI 명령어 사용 권한
+    default: true
+  chimemc.admin:
+    description: AI 설정 리로드 및 관리 권한
+    default: op
