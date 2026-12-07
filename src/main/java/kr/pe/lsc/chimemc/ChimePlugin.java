@@ -73,6 +73,8 @@ public class ChimePlugin extends JavaPlugin implements Listener, TabExecutor {
     private KnowledgeStore knowledgeStore;
     private HistoryStore historyStore;
     private DetectiveLog detectiveLog;
+    private AgentMemory agentMemory;
+    private WorldObserver worldObserver;
     private WebSearchService webSearch;
 
     // Config cache
@@ -103,6 +105,12 @@ public class ChimePlugin extends JavaPlugin implements Listener, TabExecutor {
     private boolean summarizeLinksEnabled;
     private boolean detectiveEnabled;
     private boolean firstJoinGuideEnabled;
+    private boolean heartbeatEnabled;
+    private int heartbeatIntervalSec;
+    private int heartbeatCooldownSec;
+    private int heartbeatHighCooldownSec;
+    private int heartbeatSilenceMin;
+    private int heartbeatAfkMin;
 
     // Persona presets
     private final Map<String, PersonaPreset> presets = new LinkedHashMap<>();
@@ -114,12 +122,16 @@ public class ChimePlugin extends JavaPlugin implements Listener, TabExecutor {
     private final Map<UUID, Long> joinCooldowns = new ConcurrentHashMap<>();
     private final AtomicLong quietUntilMs = new AtomicLong(0);
     private final AtomicLong lastBotSpokeMs = new AtomicLong(0);
+    private final AtomicLong lastAnyChatMs = new AtomicLong(System.currentTimeMillis());
     private final AtomicLong lastAutoSpokeMs = new AtomicLong(0);
+    private final AtomicLong lastHeartbeatSpokeMs = new AtomicLong(0);
     private final AtomicLong lastLinkSummaryMs = new AtomicLong(0);
     private final AtomicInteger followupTurns = new AtomicInteger(0);
     private final AtomicLong lastDeathReactMs = new AtomicLong(0);
     private final AtomicLong lastAdvReactMs = new AtomicLong(0);
     private final AtomicLong lastTotemReactMs = new AtomicLong(0);
+    private volatile String lastHeartbeatSummary = "아직 실행 안 됨";
+    private BukkitTask heartbeatTask;
     private Semaphore concurrencyLimit;
 
     // Debounce burst state (synchronized on burstLock)
@@ -137,6 +149,8 @@ public class ChimePlugin extends JavaPlugin implements Listener, TabExecutor {
         knowledgeStore = new KnowledgeStore(getDataFolder().toPath().resolve("knowledge.json"));
         historyStore = new HistoryStore(getDataFolder().toPath().resolve("history.json"));
         detectiveLog = new DetectiveLog(getDataFolder().toPath().resolve("detective.json"), 80);
+        agentMemory = new AgentMemory(getDataFolder().toPath().resolve("agent-memory.json"));
+        worldObserver = new WorldObserver();
         webSearch = new WebSearchService();
         loadSettings();
 
@@ -149,10 +163,14 @@ public class ChimePlugin extends JavaPlugin implements Listener, TabExecutor {
         Bukkit.getScheduler().runTaskTimerAsynchronously(this, () -> {
             historyStore.saveIfDirty();
             detectiveLog.saveIfDirty();
+            agentMemory.saveIfDirty();
         }, 600L, 600L);
 
-        getLogger().info("ChimeMC v2.0.0 enabled! Preset=" + activePreset.id()
-                + " (" + activePreset.label() + "), WebSearch=" + searchEnabled
+        scheduleHeartbeatTask();
+
+        getLogger().info("ChimeMC v2.1.0 enabled! Preset=" + activePreset.id()
+                + " (" + activePreset.label() + "), Heartbeat=" + heartbeatEnabled
+                + " (" + heartbeatIntervalSec + "s), WebSearch=" + searchEnabled
                 + ", Detective=" + detectiveEnabled
                 + ", LLM=" + getConfig().getString("llm.base-url"));
     }
@@ -165,8 +183,13 @@ public class ChimePlugin extends JavaPlugin implements Listener, TabExecutor {
                 pendingDebounceTask = null;
             }
         }
+        if (heartbeatTask != null) {
+            heartbeatTask.cancel();
+            heartbeatTask = null;
+        }
         if (historyStore != null) historyStore.saveNow();
         if (detectiveLog != null) detectiveLog.saveNow();
+        if (agentMemory != null) agentMemory.saveNow();
         if (memoStore != null) memoStore.save();
         if (knowledgeStore != null) knowledgeStore.save();
     }
@@ -220,6 +243,13 @@ public class ChimePlugin extends JavaPlugin implements Listener, TabExecutor {
         webSearch.setTimeoutSeconds(c.getInt("search.timeout-seconds", 6));
 
         detectiveEnabled = c.getBoolean("detective.enabled", true);
+
+        heartbeatEnabled = c.getBoolean("heartbeat.enabled", true);
+        heartbeatIntervalSec = Math.max(10, c.getInt("heartbeat.interval-seconds", 20));
+        heartbeatCooldownSec = Math.max(30, c.getInt("heartbeat.cooldown-seconds", 120));
+        heartbeatHighCooldownSec = Math.max(15, c.getInt("heartbeat.high-salience-cooldown-seconds", 45));
+        heartbeatSilenceMin = Math.max(1, c.getInt("heartbeat.silence-breaker-minutes", 5));
+        heartbeatAfkMin = Math.max(1, c.getInt("heartbeat.afk-minutes", 4));
 
         sharedRules = c.getString("persona.shared-rules", "");
 
@@ -277,6 +307,9 @@ public class ChimePlugin extends JavaPlugin implements Listener, TabExecutor {
         if (knowledgeStore.size() > 0) {
             sb.append("[서버 고유 지식/규칙/밈]\n").append(knowledgeStore.formatForPrompt()).append("\n\n");
         }
+        if (agentMemory.size() > 0) {
+            sb.append("[에이전트 자율 관찰 기억]\n").append(agentMemory.formatForPrompt()).append("\n\n");
+        }
         sb.append("[서버 공유 메모/좌표]\n").append(memoStore.formatForPrompt()).append("\n\n");
         if (liveContext != null && !liveContext.isBlank()) {
             sb.append("[실시간 게임 상태]\n").append(liveContext).append("\n\n");
@@ -292,12 +325,125 @@ public class ChimePlugin extends JavaPlugin implements Listener, TabExecutor {
     private ProcessedOutput processAllTags(String raw, String authorName, String coordText) {
         if (raw == null || raw.isBlank()) return new ProcessedOutput("", List.of());
         String stripped = SEARCH_TAG.matcher(raw).replaceAll("").trim();
+        stripped = agentMemory.processNoteTags(stripped);
         MemoStore.TagProcessResult memoRes = memoStore.processAiTags(stripped, authorName, coordText);
         KnowledgeStore.TagResult knowRes = knowledgeStore.processAiTags(memoRes.cleanedText(), authorName);
         List<String> logs = new ArrayList<>();
         logs.addAll(memoRes.actionLogs());
         logs.addAll(knowRes.logs());
         return new ProcessedOutput(knowRes.cleanedText(), logs);
+    }
+
+    private void scheduleHeartbeatTask() {
+        if (heartbeatTask != null) {
+            heartbeatTask.cancel();
+            heartbeatTask = null;
+        }
+        long ticks = heartbeatIntervalSec * 20L;
+        heartbeatTask = Bukkit.getScheduler().runTaskTimer(this, () -> runHeartbeatTick(false, null), ticks, ticks);
+    }
+
+    /**
+     * OpenClaw + Generative Agents inspired autonomous heartbeat loop.
+     * Runs on main thread to observe cheap deltas, then offloads LLM reasoning asynchronously.
+     */
+    private void runHeartbeatTick(boolean forced, CommandSender manualCaller) {
+        if (!forced && (!heartbeatEnabled || isQuiet())) return;
+        if (Bukkit.getOnlinePlayers().isEmpty()) {
+            if (forced && manualCaller != null) {
+                manualCaller.sendMessage(Component.text("접속 중인 플레이어가 없어서 관찰할 대상이 없어.", NamedTextColor.GRAY));
+            }
+            return;
+        }
+
+        WorldObserver.Observation obs = worldObserver.observe(
+                lastAnyChatMs.get(),
+                heartbeatSilenceMin * 60_000L,
+                heartbeatAfkMin * 60_000L
+        );
+
+        long now = System.currentTimeMillis();
+        if (!forced) {
+            if (obs.salience() == WorldObserver.Salience.NONE) return;
+            long sinceLastHb = now - lastHeartbeatSpokeMs.get();
+            long sinceAnyChat = now - lastAnyChatMs.get();
+            switch (obs.salience()) {
+                case HIGH -> {
+                    if (sinceLastHb < heartbeatHighCooldownSec * 1000L) return;
+                }
+                case MEDIUM -> {
+                    if (sinceLastHb < heartbeatCooldownSec * 1000L) return;
+                }
+                case LOW -> {
+                    long lowCd = Math.max(heartbeatCooldownSec * 2000L, 180_000L);
+                    if (sinceLastHb < lowCd || sinceAnyChat < 25_000L) return;
+                }
+                default -> {
+                    return;
+                }
+            }
+        }
+
+        if (!concurrencyLimit.tryAcquire()) {
+            if (forced && manualCaller != null) {
+                manualCaller.sendMessage(Component.text("지금 다른 요청 처리 중이야, 잠시 뒤 다시 해봐.", NamedTextColor.GRAY));
+            }
+            return;
+        }
+
+        Player focus = obs.focusPlayer();
+        if (focus == null || !focus.isOnline()) {
+            focus = Bukkit.getOnlinePlayers().iterator().next();
+        }
+        ContextBuilder.PlayerSnapshot snap = ContextBuilder.capturePlayer(focus);
+        List<String> signals = obs.signals().isEmpty()
+                ? List.of("수동 하트비트 점검: 현재 접속자들의 실시간 상태를 관찰함")
+                : obs.signals();
+        String signalText = String.join("\n- ", signals);
+        lastHeartbeatSummary = "[" + obs.salience().name() + "] " + signals.get(0);
+
+        PersonaPreset preset = activePreset;
+        String sys = buildSystemPrompt(snap.summaryText());
+        String hbPrompt = "[자율 하트비트 관찰 - 아무도 부르지 않았음]\n"
+                + "감지된 실시간 변화:\n- " + signalText + "\n\n"
+                + (forced
+                ? "지금 플레이어들의 위치·시선·장비·인벤·행동 중 재밌거나 도움 되는 포인트를 짚어서 현재 말투로 먼저 한 문장 말을 걸어줘."
+                : "지금 진짜 먼저 말을 걸면 재밌거나 유용한 상황이면 현재 말투로 짧게 한 문장만 쳐줘. "
+                  + "별일 아니거나 방금 비슷한 얘기를 이미 했으면 다른 말 없이 정확히 HEARTBEAT_OK 만 출력해.")
+                + "\n(선택: 플레이어의 인상적인 습관/장비/행동을 기억해둘 가치가 있으면 맨 끝에 [[NOTE:플레이어명|한줄인상]] 태그를 조용히 붙여도 됨)";
+
+        final Player finalFocus = focus;
+        llm.chat(List.of(
+                new LlmClient.ChatMessage("system", sys),
+                new LlmClient.ChatMessage("user", hbPrompt)
+        ), Math.max(105, preset.maxTokens() != null ? preset.maxTokens() : 90), preset.temperature())
+                .whenComplete((raw, ex) -> {
+                    concurrencyLimit.release();
+                    if (ex != null || raw == null || raw.isBlank()) return;
+
+                    // Process silent [[NOTE:...]] even if LLM decides to stay silent (HEARTBEAT_OK)
+                    String afterNotes = agentMemory.processNoteTags(raw);
+                    String upper = afterNotes.trim().toUpperCase(Locale.ROOT);
+                    if (upper.isEmpty() || upper.equals("HEARTBEAT_OK") || upper.startsWith("HEARTBEAT_OK ")
+                            || upper.startsWith("HEARTBEAT_OK\n") || upper.equals("SKIP")) {
+                        if (forced && manualCaller != null) {
+                            Bukkit.getScheduler().runTask(this, () ->
+                                    manualCaller.sendMessage(Component.text("[하트비트] 별일 없음 (HEARTBEAT_OK)", NamedTextColor.GRAY)));
+                        }
+                        return;
+                    }
+
+                    ProcessedOutput processed = processAllTags(afterNotes, finalFocus.getName(), snap.coordText());
+                    if (processed.cleanedText().isEmpty()) return;
+
+                    long t = System.currentTimeMillis();
+                    lastHeartbeatSpokeMs.set(t);
+                    lastBotSpokeMs.set(t);
+                    lastAnyChatMs.set(t);
+                    followupTurns.set(0);
+                    historyStore.recordChat(preset.botName(), processed.cleanedText(), chatHistorySize);
+                    sendBotLines(null, processed.cleanedText(), processed.actionLogs());
+                });
     }
 
     private static boolean looksLikeFactualQuestion(String text) {
@@ -554,6 +700,7 @@ public class ChimePlugin extends JavaPlugin implements Listener, TabExecutor {
         if (msg.isEmpty()) return;
 
         historyStore.recordChat(player.getName(), msg, chatHistorySize);
+        lastAnyChatMs.set(System.currentTimeMillis());
 
         // 1. Direct trigger prefixes
         String lower = msg.toLowerCase(Locale.ROOT);
@@ -1043,14 +1190,24 @@ public class ChimePlugin extends JavaPlugin implements Listener, TabExecutor {
                 }
                 return true;
             }
+            case "heartbeat", "hb", "하트비트" -> {
+                handleHeartbeatCommand(sender, Arrays.copyOfRange(args, 1, args.length));
+                return true;
+            }
+            case "memory", "기억" -> {
+                handleMemoryCommand(sender, Arrays.copyOfRange(args, 1, args.length));
+                return true;
+            }
             case "reload" -> {
                 if (!sender.hasPermission("chimemc.admin")) {
                     sender.sendMessage(Component.text("관리자(OP)만 리로드할 수 있어.", NamedTextColor.RED));
                     return true;
                 }
                 loadSettings();
+                scheduleHeartbeatTask();
                 memoStore.load();
                 knowledgeStore.load();
+                agentMemory.load();
                 sender.sendMessage(prefixComponent().append(Component.text(
                         "설정 리로드 완료! 현재 프리셋: " + activePreset.id() + " (" + activePreset.label() + ")",
                         NamedTextColor.GREEN)));
@@ -1091,11 +1248,11 @@ public class ChimePlugin extends JavaPlugin implements Listener, TabExecutor {
                     sender.sendMessage(prefixComponent().append(Component.text(
                             "상태: " + health
                                     + " | 말투: " + activePreset.id() + "(" + activePreset.label() + ")"
+                                    + " | 하트비트: " + (heartbeatEnabled && !isQuiet() ? "ON(" + heartbeatIntervalSec + "s)" : "OFF")
                                     + " | 검색: " + (searchEnabled ? (autoSearchEnabled ? "자동+수동" : "수동") : "OFF")
-                                    + " | 자율: " + (autoChatEnabled && !isQuiet() ? "ON" : "OFF")
+                                    + " | 기억: " + agentMemory.size()
                                     + " | 메모: " + memoStore.size()
-                                    + " | 지식: " + knowledgeStore.size()
-                                    + " | 탐정로그: " + detectiveLog.size(),
+                                    + " | 탐정: " + detectiveLog.size(),
                             NamedTextColor.AQUA)));
                 }));
                 return true;
@@ -1152,6 +1309,8 @@ public class ChimePlugin extends JavaPlugin implements Listener, TabExecutor {
         sender.sendMessage(helpLine("/ai memo", "서버 공용 좌표/메모 보기·저장·삭제", "/ai memo", true));
         sender.sendMessage(helpLine("/ai teach <주제> <내용>", "서버 밈·별명·규칙 학습 (/ai forget <주제>로 삭제)", "/ai teach ", false));
         sender.sendMessage(helpLine("/ai log [개수]", "미니 탐정 로그 (상자 열기·폭발·중요블록 파괴)", "/ai log", true));
+        sender.sendMessage(helpLine("/ai heartbeat [now|on|off]", "자율 관찰 하트비트 제어 및 즉시 관찰 실행", "/ai heartbeat status", true));
+        sender.sendMessage(helpLine("/ai memory [clear]", "AI가 스스로 축적한 플레이어 관찰 기억 보기", "/ai memory", true));
         sender.sendMessage(helpLine("/ai info", "AI가 지금 보고 있는 내 상태 확인", "/ai info", true));
         sender.sendMessage(helpLine("/ai quiet [분]", "자율 채팅/리액션 끄기·켜기 (또는 N분 음소거)", "/ai quiet", true));
         sender.sendMessage(helpLine("/ai status", "AI 서버 연결·모델·메모 상태 확인", "/ai status", true));
@@ -1166,6 +1325,58 @@ public class ChimePlugin extends JavaPlugin implements Listener, TabExecutor {
                             runDirectly ? "클릭해서 바로 실행" : "클릭해서 채팅창에 입력", NamedTextColor.YELLOW)));
         }
         return cmdComp.append(Component.text(" - " + desc, NamedTextColor.GRAY));
+    }
+
+    private void handleHeartbeatCommand(CommandSender sender, String[] args) {
+        if (args.length == 0 || args[0].equalsIgnoreCase("status")) {
+            long agoSec = lastHeartbeatSpokeMs.get() == 0 ? -1 : (System.currentTimeMillis() - lastHeartbeatSpokeMs.get()) / 1000L;
+            sender.sendMessage(prefixComponent().append(Component.text(
+                    "하트비트: " + (heartbeatEnabled ? "ON" : "OFF")
+                            + " (주기 " + heartbeatIntervalSec + "초, 쿨타임 " + heartbeatCooldownSec + "초, 정적 " + heartbeatSilenceMin + "분)"
+                            + " | 마지막 발화: " + (agoSec < 0 ? "없음" : agoSec + "초 전")
+                            + " | 최근 신호: " + lastHeartbeatSummary,
+                    NamedTextColor.AQUA)));
+            return;
+        }
+        String act = args[0].toLowerCase(Locale.ROOT);
+        switch (act) {
+            case "on" -> {
+                heartbeatEnabled = true;
+                getConfig().set("heartbeat.enabled", true);
+                saveConfig();
+                Bukkit.broadcast(prefixComponent().append(Component.text("자율 관찰 하트비트 켰어!", NamedTextColor.GREEN)));
+            }
+            case "off" -> {
+                heartbeatEnabled = false;
+                getConfig().set("heartbeat.enabled", false);
+                saveConfig();
+                Bukkit.broadcast(prefixComponent().append(Component.text("자율 관찰 하트비트 껐어.", NamedTextColor.YELLOW)));
+            }
+            case "now", "run", "tick" -> {
+                sender.sendMessage(Component.text("실시간 하트비트 관찰 실행 중...", NamedTextColor.GRAY));
+                runHeartbeatTick(true, sender);
+            }
+            default -> sender.sendMessage(Component.text("사용법: /ai heartbeat [status | now | on | off]", NamedTextColor.GRAY));
+        }
+    }
+
+    private void handleMemoryCommand(CommandSender sender, String[] args) {
+        if (args.length >= 1 && args[0].equalsIgnoreCase("clear")) {
+            agentMemory.clear();
+            sender.sendMessage(prefixComponent().append(Component.text("에이전트 자율 관찰 기억을 초기화했어.", NamedTextColor.YELLOW)));
+            return;
+        }
+        List<AgentMemory.Note> list = agentMemory.list();
+        if (list.isEmpty()) {
+            sender.sendMessage(Component.text("아직 AI가 스스로 기록한 플레이어 관찰 기억이 없어.", NamedTextColor.GRAY));
+            return;
+        }
+        sender.sendMessage(Component.text("=== AI 자율 관찰 기억 (" + list.size() + "개) ===", NamedTextColor.GOLD));
+        for (AgentMemory.Note n : list) {
+            sender.sendMessage(Component.text("• " + n.subject + ": ", NamedTextColor.LIGHT_PURPLE)
+                    .append(Component.text(n.impression + " ", NamedTextColor.WHITE))
+                    .append(Component.text("(" + n.updatedAt + ")", NamedTextColor.DARK_GRAY)));
+        }
     }
 
     private void handleTeachCommand(CommandSender sender, String[] args) {
@@ -1292,13 +1503,19 @@ public class ChimePlugin extends JavaPlugin implements Listener, TabExecutor {
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         if (command.getName().equalsIgnoreCase("aip")) return List.of();
         if (args.length == 1) {
-            List<String> subs = List.of("help", "search", "wiki", "style", "teach", "forget", "memo", "log", "info", "p", "quiet", "status", "clear", "reload");
+            List<String> subs = List.of("help", "heartbeat", "memory", "search", "wiki", "style", "teach", "forget", "memo", "log", "info", "p", "quiet", "status", "clear", "reload");
             String prefix = args[0].toLowerCase(Locale.ROOT);
             return subs.stream().filter(s -> s.startsWith(prefix)).toList();
         }
         if (args.length == 2) {
             String sub = args[0].toLowerCase(Locale.ROOT);
             String prefix = args[1].toLowerCase(Locale.ROOT);
+            if (sub.equals("heartbeat") || sub.equals("hb")) {
+                return List.of("status", "now", "on", "off").stream().filter(s -> s.startsWith(prefix)).toList();
+            }
+            if (sub.equals("memory")) {
+                return List.of("list", "clear").stream().filter(s -> s.startsWith(prefix)).toList();
+            }
             if (sub.equals("style") || sub.equals("mode") || sub.equals("preset") || sub.equals("말투")) {
                 List<String> opts = new ArrayList<>();
                 opts.add("list");

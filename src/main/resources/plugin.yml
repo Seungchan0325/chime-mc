@@ -1,5 +1,5 @@
 name: ChimeMC
-version: 2.0.0
+version: 2.1.0
 main: kr.pe.lsc.chimemc.ChimePlugin
 api-version: '26.1'
 description: Ambient, context-aware LLM AI companion for Paper 26.3 with gaze awareness, proactive Minecraft Wiki/web search, switchable persona presets, and detective logs.

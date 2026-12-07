@@ -9,11 +9,10 @@
 
 ## 주요 기능
 
-### 1. 대화 & 눈치껏 자율 끼어들기 (Ambient Chat)
-- **직접 호출**: `/ai <질문>` (전체 공개), `/aip <질문>` (나만 보기), 일반 채팅 접두사 (`@ai`, `!ai`, 봇 이름)
-- **채팅 묶어 읽기 (디바운스)**: 여러 줄로 끊어 칠 때 지정 시간(`1.8초`) 모아서 한 번에 읽고 `SKIP` / 개입 판단
-- **티키타카 연속 대화**: AI가 말한 직후 30초 내 대꾸 시 최대 2턴 자연스럽게 이어서 대화
-- **음소거 제어**: `/ai quiet` (토글) 또는 `/ai quiet <분>`
+### 1. 대화 · 눈치껏 자율 끼어들기 · 에이전트 하트비트 (Ambient Chat & Heartbeat)
+- **자율 관찰 하트비트 (OpenClaw + Generative Agents 패턴)**: 아무도 부르지 않아도 `20초`마다 접속자들의 상태 변화(델타)를 관찰하고, **용암/체력 위기·차원 이동·희귀 바이옴 진입·다이아/고대잔해 획득·제자리 AFK·두 플레이어 조우·5분 이상 채팅 정적** 같은 의미 있는 신호가 감지될 때만 스스로 먼저 말을 겁니다. 별일 없으면 `HEARTBEAT_OK`로 완전 침묵(GPU 낭비·도배 방지).
+- **자율 편집 장기 기억 (Letta/MemGPT 패턴, `agent-memory.json`)**: 하트비트 중 AI가 `[[NOTE:플레이어|한줄인상]]`으로 각 유저의 습관·장비·플레이스타일을 조용히 축적하고 `/ai memory`로 열람할 수 있습니다.
+- **직접 호출 & 묶어 읽기**: `/ai <질문>` (전체 공개), `/aip <질문>` (나만 보기), 일반 채팅 접두사 (`@ai`, `!ai`, 봇 이름), `1.8초` 채팅 디바운스 + 30초 티키타카 연속 대화, `/ai quiet [분]` 음소거.
 
 ### 2. 실시간 인게임 컨텍스트 인식
 - **시선 인식 (Gaze)**: 현재 쳐다보는 블록(8m, 좌표 포함) 및 몹/플레이어(10m, 체력 포함)
@@ -57,6 +56,8 @@
 | `/ai memo [list\|save\|del]` | 서버 공용 좌표/메모 관리 |
 | `/ai teach <주제> <내용>` | 서버 고유 지식·별명·규칙 학습 (`/ai forget <주제>`) |
 | `/ai log [개수]` | 최근 미니 탐정 로그 열람 |
+| `/ai heartbeat [now\|on\|off\|status]` | 자율 관찰 하트비트 제어 및 즉시 관찰 실행 |
+| `/ai memory [clear]` | AI가 스스로 기록한 플레이어 관찰 기억 열람/초기화 |
 | `/ai info` | AI가 지금 보고 있는 내 상태 확인 |
 | `/ai quiet [분]` | 자율 채팅/리액션 토글 또는 N분 음소거 |
 | `/ai status` | LLM 서버 연결·모델·메모·탐정로그 상태 확인 |
@@ -72,11 +73,11 @@
 - **OpenAI 호환 LLM 서버**: `llama-server` (`llama.cpp`), Ollama, vLLM, LM Studio, OpenAI 등
 
 ### 설치
-1. [Releases](https://github.com/Seungchan0325/chime-mc/releases)에서 `ChimeMC-2.0.0.jar`를 다운로드하거나 직접 빌드합니다:
+1. [Releases](https://github.com/Seungchan0325/chime-mc/releases)에서 `ChimeMC-2.1.0.jar`를 다운로드하거나 직접 빌드합니다:
    ```bash
    gradle clean build
    ```
-2. `build/libs/ChimeMC-2.0.0.jar`를 서버의 `plugins/` 폴더에 넣고 서버를 시작합니다.
+2. `build/libs/ChimeMC-2.1.0.jar`를 서버의 `plugins/` 폴더에 넣고 서버를 시작합니다.
 3. 생성된 `plugins/ChimeMC/config.yml`에서 LLM 엔드포인트와 API 키를 입력한 뒤 인게임에서 `/ai reload`를 실행합니다:
    ```yaml
    llm:

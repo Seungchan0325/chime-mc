@@ -62,6 +62,21 @@ detective:
   # 미니 탐정 로그 (상자 열기, 폭발 + 근처 유저, 중요 블록 파괴 최근 80건 기록)
   enabled: true
 
+heartbeat:
+  # OpenClaw / Generative Agents 스타일 자율 관찰 하트비트
+  # 아무도 안 불러도 위기·희귀바이옴·차원 이동·광물 획득·AFK·정적을 감지해 먼저 말을 걺
+  enabled: true
+  # 상태 관찰 주기 (초) - 변화가 없으면 LLM을 호출하지 않음 (HEARTBEAT_OK fast-path)
+  interval-seconds: 20
+  # 일반 변화 발화 쿨타임 (초)
+  cooldown-seconds: 120
+  # 위기/대박(용암·체력 위기·고대잔해) 발화 쿨타임 (초)
+  high-salience-cooldown-seconds: 45
+  # 접속자가 있는데 아무도 채팅 안 할 때 먼저 말 걸기까지 정적 기준 (분)
+  silence-breaker-minutes: 5
+  # 제자리 AFK 감지 기준 (분)
+  afk-minutes: 4
+
 persona:
   # 인게임에서 /ai style <프리셋> 으로 변경 가능
   active-preset: "dc"

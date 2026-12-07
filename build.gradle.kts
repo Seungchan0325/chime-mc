@@ -3,7 +3,7 @@ plugins {
 }
 
 group = "kr.pe.lsc"
-version = "2.0.0"
+version = "2.1.0"
 
 java {
     toolchain {
@@ -26,5 +26,5 @@ tasks.withType<JavaCompile>().configureEach {
 }
 
 tasks.jar {
-    archiveFileName.set("ChimeMC-2.0.0.jar")
+    archiveFileName.set("ChimeMC-2.1.0.jar")
 }
